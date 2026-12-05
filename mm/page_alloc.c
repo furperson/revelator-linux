@@ -3781,6 +3781,23 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 	return false;
 }
 
+/*
+ * Detect low free memory in the allocation path so frees can reduce pcp->high
+ * without checking the high watermark on the hotter free path.
+ */
+static __always_inline bool zone_watermark_fast_high(struct zone *zone,
+		unsigned int order, unsigned int highest_zoneidx,
+		unsigned int alloc_flags, gfp_t gfp)
+{
+	if (test_bit(ZONE_BELOW_HIGH, &zone->flags))
+		return false;
+	if (zone_watermark_fast(zone, order, high_wmark_pages(zone),
+				highest_zoneidx, alloc_flags, gfp))
+		return true;
+	set_bit(ZONE_BELOW_HIGH, &zone->flags);
+	return false;
+}
+
 #ifdef CONFIG_NUMA
 int __read_mostly node_reclaim_distance = RECLAIM_DISTANCE;
 
@@ -3923,7 +3940,7 @@ static struct page *get_revelator_page(gfp_t gfp, unsigned int alloc_flags,
 		struct zoneref *z = ac->preferred_zoneref;
 		struct page *candidate = pfn_to_online_page(pfn);
 		struct zone *zone, *target;
-		unsigned long flags, mark;
+		unsigned long flags;
 
 		if (!candidate)
 			continue;
@@ -3940,9 +3957,11 @@ static struct page *get_revelator_page(gfp_t gfp, unsigned int alloc_flags,
 			continue;
 
 		spin_lock_irqsave(&zone->lock, flags);
-		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
-		if (zone_watermark_fast(zone, 0, mark, ac->highest_zoneidx,
-					alloc_flags, gfp) &&
+		if ((zone_watermark_fast_high(zone, 0, ac->highest_zoneidx,
+					      alloc_flags, gfp) ||
+		     zone_watermark_fast(zone, 0,
+				wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK),
+				ac->highest_zoneidx, alloc_flags, gfp)) &&
 		    revelator_take_pfn(zone, candidate, pfn, ac->migratetype,
 				       alloc_flags, placement->table)) {
 			page = candidate;
@@ -4216,25 +4235,10 @@ retry:
 
 		cond_accept_memory(zone, order, alloc_flags);
 
-		/*
-		 * Detect whether the number of free pages is below high
-		 * watermark.  If so, we will decrease pcp->high and free
-		 * PCP pages in free path to reduce the possibility of
-		 * premature page reclaiming.  Detection is done here to
-		 * avoid to do that in hotter free path.
-		 */
-		if (test_bit(ZONE_BELOW_HIGH, &zone->flags))
-			goto check_alloc_wmark;
-
-		mark = high_wmark_pages(zone);
-		if (zone_watermark_fast(zone, order, mark,
-					ac->highest_zoneidx, alloc_flags,
-					gfp_mask))
+		if (zone_watermark_fast_high(zone, order, ac->highest_zoneidx,
+					     alloc_flags, gfp_mask))
 			goto try_this_zone;
-		else
-			set_bit(ZONE_BELOW_HIGH, &zone->flags);
 
-check_alloc_wmark:
 		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
 		if (!zone_watermark_fast(zone, order, mark,
 				       ac->highest_zoneidx, alloc_flags,
