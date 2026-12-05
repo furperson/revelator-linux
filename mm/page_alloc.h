@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/mmzone.h>
 #include <linux/nodemask.h>
+#include <linux/revelator.h>
 #include <linux/types.h>
 
 #define ALLOC_DEFAULT		0
@@ -239,7 +240,7 @@ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order, int nid,
 	alloc_hooks(__alloc_frozen_pages_noprof(__VA_ARGS__))
 
 struct revelator_alloc {
-	unsigned long pfns[3];
+	unsigned long pfns[REVELATOR_MAX_DATA_TIERS];
 	u8 nr;
 	u8 tier;
 	bool table;

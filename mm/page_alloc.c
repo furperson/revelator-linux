@@ -64,6 +64,8 @@
 
 #ifdef CONFIG_REVELATOR_KUNIT_TEST
 #include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/workqueue.h>
 #endif
 
 /* Free Page Internal flags: for internal, non-pcp variants of free_pages(). */
@@ -4130,9 +4132,159 @@ static void revelator_buddy_claim_test(struct kunit *test)
 	kunit_skip(test, "no free movable pageblock");
 }
 
+/*
+ * Keep all but the selected frame pinned in an ordinary MOVABLE buddy block.
+ * Return the selected frame directly to the buddy tail, not to the PCP cache.
+ */
+#define REVELATOR_TEST_ORDER	3
+
+static struct page *revelator_test_block(struct kunit *test)
+{
+	struct page *block = alloc_pages(GFP_HIGHUSER_MOVABLE, REVELATOR_TEST_ORDER);
+
+	if (!block) {
+		KUNIT_FAIL(test, "could not allocate movable test block");
+		return NULL;
+	}
+	if (get_pageblock_migratetype(block) != MIGRATE_MOVABLE) {
+		__free_pages(block, REVELATOR_TEST_ORDER);
+		kunit_skip(test, "test block must be MIGRATE_MOVABLE");
+		return NULL;
+	}
+	split_page(block, REVELATOR_TEST_ORDER);
+	return block;
+}
+
+static void revelator_test_release(struct page *page)
+{
+	if (put_page_testzero(page))
+		__free_pages_ok(page, 0, FPI_TO_TAIL);
+}
+
+static void revelator_buddy_tiers_test(struct kunit *test)
+{
+	struct revelator_alloc placement = { .nr = REVELATOR_MAX_DATA_TIERS };
+	unsigned long owned = GENMASK((1 << REVELATOR_TEST_ORDER) - 1, 0);
+	struct page *block, *page;
+	unsigned int i;
+
+	block = revelator_test_block(test);
+	if (!block)
+		return;
+	for (i = 0; i < placement.nr; i++)
+		placement.pfns[i] = page_to_pfn(block + i);
+
+	for (i = 0; i < placement.nr; i++) {
+		owned &= ~BIT(i);
+		revelator_test_release(block + i);
+		page = alloc_hooks(alloc_revelator_frozen_pages_noprof(
+			GFP_HIGHUSER_MOVABLE, NUMA_NO_NODE, NULL, &placement));
+		KUNIT_EXPECT_PTR_EQ(test, page, block + i);
+		KUNIT_EXPECT_EQ(test, placement.tier, i + 1);
+		if (page != block + i) {
+			if (page)
+				free_frozen_pages(page, 0);
+			break;
+		}
+		set_page_refcounted(page);
+		owned |= BIT(i);
+	}
+	if (i == placement.nr) {
+		page = alloc_hooks(alloc_revelator_frozen_pages_noprof(
+			GFP_HIGHUSER_MOVABLE, NUMA_NO_NODE, NULL, &placement));
+		KUNIT_EXPECT_NOT_NULL(test, page);
+		KUNIT_EXPECT_EQ(test, placement.tier, 0);
+		if (page)
+			free_frozen_pages(page, 0);
+	}
+	for_each_set_bit(i, &owned, 1 << REVELATOR_TEST_ORDER)
+		__free_page(block + i);
+}
+
+struct revelator_claim_work {
+	struct work_struct work;
+	struct completion ready;
+	struct completion *start;
+	struct page *page;
+	struct revelator_alloc placement;
+	int cpu;
+};
+
+static void revelator_claim_workfn(struct work_struct *work)
+{
+	struct revelator_claim_work *claim =
+		container_of(work, struct revelator_claim_work, work);
+
+	claim->cpu = get_cpu();
+	put_cpu();
+	complete(&claim->ready);
+	wait_for_completion(claim->start);
+	claim->page = alloc_hooks(alloc_revelator_frozen_pages_noprof(
+		GFP_HIGHUSER_MOVABLE, NUMA_NO_NODE, NULL, &claim->placement));
+}
+
+static void revelator_buddy_race_test(struct kunit *test)
+{
+	DECLARE_COMPLETION_ONSTACK(start);
+	struct revelator_claim_work claim[2] = {};
+	struct page *block, *page;
+	unsigned int cpu[2], i, winners = 0;
+
+	cpus_read_lock();
+	cpu[0] = cpumask_first(cpu_online_mask);
+	cpu[1] = cpumask_next(cpu[0], cpu_online_mask);
+	if (cpu[1] >= nr_cpu_ids) {
+		kunit_skip(test, "requires two online harts");
+		goto unlock;
+	}
+
+	block = revelator_test_block(test);
+	if (!block)
+		goto unlock;
+	for (i = 0; i < ARRAY_SIZE(claim); i++) {
+		INIT_WORK_ONSTACK(&claim[i].work, revelator_claim_workfn);
+		init_completion(&claim[i].ready);
+		claim[i].start = &start;
+		claim[i].placement.nr = 1;
+		claim[i].placement.pfns[0] = page_to_pfn(block);
+		schedule_work_on(cpu[i], &claim[i].work);
+	}
+	for (i = 0; i < ARRAY_SIZE(claim); i++)
+		wait_for_completion(&claim[i].ready);
+	revelator_test_release(block);
+	complete_all(&start);
+	for (i = 0; i < ARRAY_SIZE(claim); i++) {
+		flush_work(&claim[i].work);
+		destroy_work_on_stack(&claim[i].work);
+		KUNIT_EXPECT_EQ(test, claim[i].cpu, (int)cpu[i]);
+		KUNIT_EXPECT_NOT_NULL(test, claim[i].page);
+		KUNIT_EXPECT_EQ(test, claim[i].placement.tier, claim[i].page == block);
+		winners += claim[i].page == block;
+	}
+	KUNIT_EXPECT_EQ(test, winners, 1U);
+	for (i = 0; i < ARRAY_SIZE(claim); i++)
+		if (claim[i].page && (!i || claim[i].page != claim[0].page))
+			free_frozen_pages(claim[i].page, 0);
+
+	/* Verify the winner's PFN is back in the buddy after the test-only drain. */
+	__drain_all_pages(page_zone(block), true);
+	page = alloc_hooks(alloc_revelator_frozen_pages_noprof(
+		GFP_HIGHUSER_MOVABLE, NUMA_NO_NODE, NULL, &claim[0].placement));
+	KUNIT_EXPECT_PTR_EQ(test, page, block);
+	KUNIT_EXPECT_EQ(test, claim[0].placement.tier, 1);
+	if (page)
+		free_frozen_pages(page, 0);
+	for (i = 1; i < 1 << REVELATOR_TEST_ORDER; i++)
+		__free_page(block + i);
+unlock:
+	cpus_read_unlock();
+}
+
 static struct kunit_case revelator_buddy_cases[] = {
 	KUNIT_CASE(revelator_buddy_split_test),
 	KUNIT_CASE(revelator_buddy_claim_test),
+	KUNIT_CASE(revelator_buddy_tiers_test),
+	KUNIT_CASE(revelator_buddy_race_test),
 	{}
 };
 

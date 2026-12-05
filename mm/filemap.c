@@ -3716,8 +3716,6 @@ EXPORT_SYMBOL(filemap_fault);
 static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
 		pgoff_t start)
 {
-	struct mm_struct *mm = vmf->vma->vm_mm;
-
 	/* Huge page is mapped? No need to proceed. */
 	if (pmd_trans_huge(*vmf->pmd)) {
 		folio_unlock(folio);
@@ -3736,7 +3734,7 @@ static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
 	}
 
 	if (pmd_none(*vmf->pmd) && vmf->prealloc_pte)
-		pmd_install(mm, vmf->pmd, &vmf->prealloc_pte);
+		vmf_install_pte(vmf);
 
 	return false;
 }

@@ -19,8 +19,8 @@ static inline bool riscv_revelator_enabled(void)
 /* The switch holds local IRQs disabled from disable through bind. */
 void riscv_revelator_disable(void);
 void riscv_revelator_bind(struct mm_struct *mm);
-/* The accounting lock and local IRQ disable cover the whole snapshot. */
-void riscv_revelator_refresh(struct mm_struct *mm);
+/* Called on window completion with the accounting lock and IRQs disabled. */
+void riscv_revelator_publish(struct mm_struct *mm);
 #else
 static inline bool riscv_revelator_enabled(void) { return false; }
 static inline void riscv_revelator_disable(void) { }

@@ -36,6 +36,29 @@ TRACE_EVENT(revelator_alloc,
 		  __entry->pfn, __entry->count)
 );
 
+TRACE_EVENT(revelator_install,
+
+	TP_PROTO(u64 mm_id, u64 key, bool table, unsigned long pfn),
+	TP_ARGS(mm_id, key, table, pfn),
+
+	TP_STRUCT__entry(
+		__field(u64, mm_id)
+		__field(u64, key)
+		__field(bool, table)
+		__field(unsigned long, pfn)
+	),
+
+	TP_fast_assign(
+		__entry->mm_id = mm_id;
+		__entry->key = key;
+		__entry->table = table;
+		__entry->pfn = pfn;
+	),
+
+	TP_printk("mm_id=%llu key=%#llx table=%u pfn=%#lx",
+		  __entry->mm_id, __entry->key, __entry->table, __entry->pfn)
+);
+
 #endif /* _TRACE_REVELATOR_H */
 
 #include <trace/define_trace.h>

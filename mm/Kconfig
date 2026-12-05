@@ -1514,6 +1514,7 @@ config LAZY_MMU_MODE_KUNIT_TEST
 config REVELATOR
 	bool "Revelator experimental Sv48 page placement"
 	depends on RISCV && 64BIT && MMU && !RISCV_M_MODE
+	select IRQ_WORK
 	help
 	  Try address-derived physical frames for eligible user pages with
 	  revelator=data or revelator=data+pt. Requires the matching 4 KiB,

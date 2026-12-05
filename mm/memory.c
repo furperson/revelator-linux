@@ -80,6 +80,14 @@
 #include <linux/revelator.h>
 #include <linux/uaccess.h>
 
+#ifdef CONFIG_REVELATOR_KUNIT_TEST
+#include <kunit/test.h>
+#include <linux/completion.h>
+#include <linux/cpu.h>
+#include <linux/workqueue.h>
+#include <trace/events/revelator.h>
+#endif
+
 #include <trace/events/kmem.h>
 
 #include <asm/io.h>
@@ -424,9 +432,11 @@ void free_pgtables(struct mmu_gather *tlb, struct unmap_desc *unmap)
 	} while (vma);
 }
 
-void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte)
+static bool pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t pte,
+			unsigned long addr, bool placed)
 {
 	spinlock_t *ptl = pmd_lock(mm, pmd);
+	bool installed = false;
 
 	if (likely(pmd_none(*pmd))) {	/* Has another populated it ? */
 		mm_inc_nr_ptes(mm);
@@ -444,26 +454,31 @@ void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte)
 		 * smp_rmb() barriers in page table walking code.
 		 */
 		smp_wmb(); /* Could be smp_wmb__xxx(before|after)_spin_lock */
-		pmd_populate(mm, pmd, *pte);
-		*pte = NULL;
+		pmd_populate(mm, pmd, pte);
+#ifdef CONFIG_REVELATOR
+		if (placed)
+			revelator_record_install(mm, addr, true, page_to_pfn(pte));
+#endif
+		installed = true;
 	}
 	spin_unlock(ptl);
+	return installed;
 }
 
-static int install_new_pte(struct mm_struct *mm, pmd_t *pmd, pgtable_t new)
+static int install_new_pte(struct mm_struct *mm, pmd_t *pmd, pgtable_t new,
+			   unsigned long addr, bool placed)
 {
 	if (!new)
 		return -ENOMEM;
 
-	pmd_install(mm, pmd, &new);
-	if (new)
+	if (!pmd_install(mm, pmd, new, addr, placed))
 		pte_free(mm, new);
 	return 0;
 }
 
 int __pte_alloc(struct mm_struct *mm, pmd_t *pmd)
 {
-	return install_new_pte(mm, pmd, pte_alloc_one(mm));
+	return install_new_pte(mm, pmd, pte_alloc_one(mm), 0, false);
 }
 
 #ifdef CONFIG_REVELATOR
@@ -480,24 +495,68 @@ static pgtable_t pte_alloc_revelator_noprof(struct mm_struct *mm,
 }
 #endif
 
-static inline int pte_alloc_anon(struct vm_fault *vmf)
+static pgtable_t pte_alloc_one_at(struct mm_struct *mm, unsigned long addr,
+				  bool *placed)
 {
-	struct mm_struct *mm = vmf->vma->vm_mm;
 #ifdef CONFIG_REVELATOR
 	struct revelator_alloc placement;
-#endif
+	pgtable_t pte;
 
-	if (likely(!pmd_none(*vmf->pmd)))
-		return 0;
-#ifdef CONFIG_REVELATOR
-	placement.nr = revelator_candidates(mm, vmf->address, true, placement.pfns);
+	placement.nr = revelator_candidates(mm, addr, true, placement.pfns);
 	if (placement.nr) {
 		placement.table = true;
-		return install_new_pte(mm, vmf->pmd, alloc_hooks(
-				pte_alloc_revelator_noprof(mm, vmf->address, &placement)));
+		pte = alloc_hooks(pte_alloc_revelator_noprof(mm, addr, &placement));
+		*placed = !!pte;
+		return pte;
 	}
 #endif
-	return __pte_alloc(mm, vmf->pmd);
+	*placed = false;
+	return pte_alloc_one(mm);
+}
+
+int __pte_alloc_at(struct mm_struct *mm, pmd_t *pmd, unsigned long addr)
+{
+	bool placed;
+	pgtable_t new;
+
+	new = pte_alloc_one_at(mm, addr, &placed);
+	return install_new_pte(mm, pmd, new, addr, placed);
+}
+
+static inline pte_t *pte_alloc_map_lock_at(struct mm_struct *mm, pmd_t *pmd,
+					   unsigned long addr, spinlock_t **ptl)
+{
+	if (pte_alloc_at(mm, pmd, addr))
+		return NULL;
+	return pte_offset_map_lock(mm, pmd, addr, ptl);
+}
+
+static pgtable_t vmf_prealloc_pte(struct vm_fault *vmf)
+{
+	bool placed;
+
+	vmf->prealloc_pte = pte_alloc_one_at(vmf->vma->vm_mm, vmf->address, &placed);
+#ifdef CONFIG_REVELATOR
+	vmf->revelator_pte_placed = placed;
+#endif
+	return vmf->prealloc_pte;
+}
+
+void vmf_install_pte(struct vm_fault *vmf)
+{
+	bool placed = false;
+
+#ifdef CONFIG_REVELATOR
+	placed = vmf->revelator_pte_placed;
+#endif
+	/* A loser keeps its preallocation for retry or cleanup by do_fault(). */
+	if (pmd_install(vmf->vma->vm_mm, vmf->pmd, vmf->prealloc_pte,
+			vmf->address, placed)) {
+		vmf->prealloc_pte = NULL;
+#ifdef CONFIG_REVELATOR
+		vmf->revelator_pte_placed = false;
+#endif
+	}
 }
 
 int __pte_alloc_kernel(pmd_t *pmd)
@@ -1320,11 +1379,12 @@ copy_pte:
 	return 1;
 }
 
-static inline struct folio *prealloc_zeroed_folio(struct mm_struct *mm,
-		struct vm_area_struct *vma, unsigned long addr, bool place)
+static inline struct folio *alloc_order0_anon_folio(struct mm_struct *mm,
+		struct vm_area_struct *vma, unsigned long addr, bool need_zero,
+		bool *placed)
 {
 #ifdef CONFIG_REVELATOR
-	if (place) {
+	if (placed) {
 		struct revelator_alloc placement;
 
 		placement.nr = revelator_candidates(mm, addr, false, placement.pfns);
@@ -1335,28 +1395,28 @@ static inline struct folio *prealloc_zeroed_folio(struct mm_struct *mm,
 			folio = alloc_hooks(vma_alloc_revelator_folio_noprof(
 					GFP_HIGHUSER_MOVABLE, vma, addr, &placement));
 			if (folio) {
-				if (user_alloc_needs_zeroing())
+				if (need_zero && user_alloc_needs_zeroing())
 					clear_user_highpage(&folio->page, addr);
 				revelator_account(mm, addr, false, placement.tier,
 						  folio_pfn(folio));
+				*placed = true;
 			}
 			return folio;
 		}
 	}
 #endif
-	return vma_alloc_zeroed_movable_folio(vma, addr);
+	if (need_zero)
+		return vma_alloc_zeroed_movable_folio(vma, addr);
+	return vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, addr);
 }
 
 static inline struct folio *folio_prealloc(struct mm_struct *src_mm,
 		struct vm_area_struct *vma, unsigned long addr, bool need_zero,
-		bool place)
+		bool *placed)
 {
 	struct folio *new_folio;
 
-	if (need_zero)
-		new_folio = prealloc_zeroed_folio(src_mm, vma, addr, place);
-	else
-		new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, addr);
+	new_folio = alloc_order0_anon_folio(src_mm, vma, addr, need_zero, placed);
 
 	if (!new_folio)
 		return NULL;
@@ -1400,7 +1460,7 @@ again:
 	 * (whereas vma_needs_copy() skips areas without anon_vma).  A rework
 	 * can remove such assumptions later, but this is good enough for now.
 	 */
-	dst_pte = pte_alloc_map_lock(dst_mm, dst_pmd, addr, &dst_ptl);
+	dst_pte = pte_alloc_map_lock_at(dst_mm, dst_pmd, addr, &dst_ptl);
 	if (!dst_pte) {
 		ret = -ENOMEM;
 		goto out;
@@ -1498,6 +1558,7 @@ again:
 	cond_resched();
 
 	if (ret == -EIO) {
+		/* Swap-slot refcount metadata is not a user page table. */
 		VM_WARN_ON_ONCE(!entry.val);
 		if (swap_retry_table_alloc(entry, GFP_KERNEL) < 0) {
 			ret = -ENOMEM;
@@ -1507,7 +1568,8 @@ again:
 	} else if (ret == -EBUSY || unlikely(ret == -EHWPOISON)) {
 		goto out;
 	} else if (ret ==  -EAGAIN) {
-		prealloc = folio_prealloc(src_mm, src_vma, addr, false, false);
+		/* This copy uses src_vma's policy but is installed into dst_mm. */
+		prealloc = folio_prealloc(src_mm, src_vma, addr, false, NULL);
 		if (!prealloc)
 			return -ENOMEM;
 	} else if (ret < 0) {
@@ -2499,8 +2561,171 @@ pte_t *get_locked_pte(struct mm_struct *mm, unsigned long addr,
 
 	if (!pmd)
 		return NULL;
-	return pte_alloc_map_lock(mm, pmd, addr, ptl);
+	return pte_alloc_map_lock_at(mm, pmd, addr, ptl);
 }
+
+#ifdef CONFIG_REVELATOR_KUNIT_TEST
+#define REVELATOR_TEST_MM_ID U64_MAX
+
+struct revelator_pte_trace {
+	unsigned int installed;
+	unsigned long pfn;
+};
+
+static void revelator_pte_installed(void *data, u64 mm_id, u64 key,
+				    bool table, unsigned long pfn)
+{
+	struct revelator_pte_trace *trace = data;
+
+	if (mm_id == REVELATOR_TEST_MM_ID && table && key == 1) {
+		trace->installed++;
+		trace->pfn = pfn;
+	}
+}
+
+struct revelator_pte_attempt {
+	struct work_struct work;
+	struct completion ready;
+	struct completion *start;
+	struct mm_struct *mm;
+	pmd_t *pmd;
+	pgtable_t table;
+};
+
+static void revelator_pte_install_work(struct work_struct *work)
+{
+	struct revelator_pte_attempt *attempt =
+		container_of(work, struct revelator_pte_attempt, work);
+
+	complete(&attempt->ready);
+	wait_for_completion(attempt->start);
+	install_new_pte(attempt->mm, attempt->pmd, attempt->table, PMD_SIZE, true);
+}
+
+static void revelator_pte_install_race(struct kunit *test)
+{
+	struct revelator_pte_attempt attempts[2] = {};
+	const unsigned long addr = PMD_SIZE;
+	struct revelator_pte_trace trace = {};
+	bool registered = false;
+	DECLARE_COMPLETION_ONSTACK(start);
+	struct mm_struct *mm;
+	struct mmu_gather tlb;
+	pgtable_t winner;
+	unsigned long upper_bytes;
+	pmd_t *pmd;
+	unsigned int cpu;
+	int i, queued = 0;
+
+	mm = mm_alloc();
+	KUNIT_ASSERT_NOT_NULL(test, mm);
+	mm->revelator.id = REVELATOR_TEST_MM_ID;
+	if (IS_ENABLED(CONFIG_TRACEPOINTS)) {
+		registered = !register_trace_revelator_install(revelator_pte_installed,
+							       &trace);
+		KUNIT_EXPECT_TRUE(test, registered);
+	}
+
+	mmap_write_lock(mm);
+	pmd = walk_to_pmd(mm, addr);
+	mmap_write_unlock(mm);
+	if (!pmd) {
+		KUNIT_FAIL(test, "could not allocate test PMD");
+		goto free_tables;
+	}
+
+	upper_bytes = mm_pgtables_bytes(mm);
+	for (i = 0; i < ARRAY_SIZE(attempts); i++) {
+		attempts[i].table = pte_alloc_one(mm);
+		if (!attempts[i].table) {
+			KUNIT_FAIL(test, "could not allocate PTE table %d", i);
+			while (i--)
+				pte_free(mm, attempts[i].table);
+			goto free_tables;
+		}
+	}
+
+	/* Keep a reference so the test can inspect a freed loser's page. */
+	for (i = 0; i < ARRAY_SIZE(attempts); i++)
+		get_page(attempts[i].table);
+
+	/* Queue both prepared contenders before either can install its table. */
+	cpus_read_lock();
+	cpu = cpumask_first(cpu_online_mask);
+	if (cpumask_next(cpu, cpu_online_mask) < nr_cpu_ids) {
+		for (; queued < ARRAY_SIZE(attempts); queued++) {
+			struct revelator_pte_attempt *attempt = &attempts[queued];
+
+			attempt->mm = mm;
+			attempt->pmd = pmd;
+			attempt->start = &start;
+			init_completion(&attempt->ready);
+			INIT_WORK_ONSTACK(&attempt->work, revelator_pte_install_work);
+			if (!schedule_work_on(cpu, &attempt->work)) {
+				KUNIT_FAIL(test, "could not queue PTE installer on CPU %u", cpu);
+				destroy_work_on_stack(&attempt->work);
+				break;
+			}
+			wait_for_completion(&attempt->ready);
+			cpu = cpumask_next(cpu, cpu_online_mask);
+		}
+		complete_all(&start);
+		for (i = 0; i < queued; i++) {
+			flush_work(&attempts[i].work);
+			destroy_work_on_stack(&attempts[i].work);
+		}
+	}
+	cpus_read_unlock();
+
+	/* On UP, exercise the same winner and loser with sequential installs. */
+	for (i = queued; i < ARRAY_SIZE(attempts); i++)
+		install_new_pte(mm, pmd, attempts[i].table, addr, true);
+
+	winner = pmd_none(*pmd) ? NULL : pmd_pgtable(*pmd);
+	KUNIT_EXPECT_TRUE(test, winner == attempts[0].table || winner == attempts[1].table);
+	if (registered) {
+		KUNIT_EXPECT_EQ(test, trace.installed, 1U);
+		if (winner)
+			KUNIT_EXPECT_EQ(test, trace.pfn, page_to_pfn(winner));
+	}
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm),
+			upper_bytes + PTRS_PER_PTE * sizeof(pte_t));
+	for (i = 0; i < ARRAY_SIZE(attempts); i++) {
+		struct page *page = attempts[i].table;
+		bool won = page == winner;
+
+		KUNIT_EXPECT_EQ(test, page_count(page), won ? 2 : 1);
+		KUNIT_EXPECT_EQ(test, folio_test_pgtable(page_folio(page)), won);
+		put_page(page);
+	}
+
+free_tables:
+	if (registered) {
+		unregister_trace_revelator_install(revelator_pte_installed, &trace);
+		tracepoint_synchronize_unregister();
+	}
+	mmap_write_lock(mm);
+	tlb_gather_mmu_fullmm(&tlb, mm);
+	free_pgd_range(&tlb, addr, addr + PMD_SIZE, 0, 0);
+	tlb_finish_mmu(&tlb);
+	mmap_write_unlock(mm);
+	KUNIT_EXPECT_EQ(test, mm_pgtables_bytes(mm), 0UL);
+	for (i = 0; i < NR_MM_COUNTERS; i++)
+		KUNIT_EXPECT_EQ(test, percpu_counter_sum(&mm->rss_stat[i]), 0LL);
+	mmput(mm);
+}
+
+static struct kunit_case revelator_pte_cases[] = {
+	KUNIT_CASE(revelator_pte_install_race),
+	{}
+};
+
+static struct kunit_suite revelator_pte_suite = {
+	.name = "revelator_pte",
+	.test_cases = revelator_pte_cases,
+};
+kunit_test_suite(revelator_pte_suite);
+#endif
 
 static bool vm_mixed_zeropage_allowed(struct vm_area_struct *vma)
 {
@@ -2648,7 +2873,7 @@ more:
 
 	/* Allocate the PTE if necessary; takes PMD lock once only. */
 	ret = -ENOMEM;
-	if (pte_alloc(mm, pmd))
+	if (pte_alloc_at(mm, pmd, addr))
 		goto out;
 
 	while (pages_to_write_in_pmd) {
@@ -3118,7 +3343,7 @@ static int remap_pte_range(struct mm_struct *mm, pmd_t *pmd,
 	spinlock_t *ptl;
 	int err = 0;
 
-	mapped_pte = pte = pte_alloc_map_lock(mm, pmd, addr, &ptl);
+	mapped_pte = pte = pte_alloc_map_lock_at(mm, pmd, addr, &ptl);
 	if (!pte)
 		return -ENOMEM;
 	lazy_mmu_mode_enable();
@@ -3522,7 +3747,7 @@ static int apply_to_pte_range(struct mm_struct *mm, pmd_t *pmd,
 	if (create) {
 		mapped_pte = pte = (mm == &init_mm) ?
 			pte_alloc_kernel_track(pmd, addr, mask) :
-			pte_alloc_map_lock(mm, pmd, addr, &ptl);
+			pte_alloc_map_lock_at(mm, pmd, addr, &ptl);
 		if (!pte)
 			return -ENOMEM;
 	} else {
@@ -4072,6 +4297,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	struct mmu_notifier_range range;
 	vm_fault_t ret;
 	bool pfn_is_zero;
+	bool placed = false;
 
 	delayacct_wpcopy_start();
 
@@ -4082,7 +4308,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 		goto out;
 
 	pfn_is_zero = is_zero_pfn(pte_pfn(vmf->orig_pte));
-	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero, false);
+	new_folio = folio_prealloc(mm, vma, vmf->address, pfn_is_zero, &placed);
 	if (!new_folio)
 		goto oom;
 
@@ -4159,6 +4385,9 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 		BUG_ON(unshare && pte_write(entry));
 		set_pte_at(mm, vmf->address, vmf->pte, entry);
 		update_mmu_cache_range(vmf, vma, vmf->address, vmf->pte, 1);
+		if (placed)
+			revelator_record_install(mm, vmf->address, false,
+						  folio_pfn(new_folio));
 		if (old_folio) {
 			/*
 			 * Only after switching the pte to the new page may
@@ -5409,7 +5638,7 @@ static bool pte_range_none(pte_t *pte, int nr_pages)
 	return true;
 }
 
-static struct folio *alloc_anon_folio(struct vm_fault *vmf)
+static struct folio *alloc_anon_folio(struct vm_fault *vmf, bool *placed)
 {
 	struct vm_area_struct *vma = vmf->vma;
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
@@ -5496,7 +5725,7 @@ next:
 fallback:
 #endif
 	return folio_prealloc(vma->vm_mm, vma, vmf->address, true,
-			      vmf->flags & FAULT_FLAG_WRITE);
+			      vmf->flags & FAULT_FLAG_WRITE ? placed : NULL);
 }
 
 void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
@@ -5541,6 +5770,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	struct vm_area_struct *vma = vmf->vma;
 	unsigned long addr = vmf->address;
 	struct folio *folio;
+	bool placed = false;
 	vm_fault_t ret = 0;
 	int nr_pages;
 	pte_t entry;
@@ -5553,7 +5783,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	 * Allocate the table separately from mapping it, so that OOM can
 	 * be distinguished from a transient failure of pte_offset_map().
 	 */
-	if (pte_alloc_anon(vmf))
+	if (pte_alloc_at(vma->vm_mm, vmf->pmd, addr))
 		return VM_FAULT_OOM;
 
 	/* Use the zero-page for reads */
@@ -5591,7 +5821,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
-	folio = alloc_anon_folio(vmf);
+	folio = alloc_anon_folio(vmf, &placed);
 	if (IS_ERR(folio))
 		return 0;
 	if (!folio)
@@ -5630,6 +5860,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	}
 	map_anon_folio_pte_pf(folio, vmf->pte, vma, addr,
 			      vmf_orig_pte_uffd_wp(vmf));
+	if (placed)
+		revelator_record_install(vma->vm_mm, addr, false, folio_pfn(folio));
 unlock:
 	if (vmf->pte)
 		pte_unmap_unlock(vmf->pte, vmf->ptl);
@@ -5668,11 +5900,8 @@ static vm_fault_t __do_fault(struct vm_fault *vmf)
 	 *				folio_unlock(B)
 	 *				# flush A, B to clear the writeback
 	 */
-	if (pmd_none(*vmf->pmd) && !vmf->prealloc_pte) {
-		vmf->prealloc_pte = pte_alloc_one(vma->vm_mm);
-		if (!vmf->prealloc_pte)
-			return VM_FAULT_OOM;
-	}
+	if (pmd_none(*vmf->pmd) && !vmf->prealloc_pte && !vmf_prealloc_pte(vmf))
+		return VM_FAULT_OOM;
 
 	ret = vma->vm_ops->fault(vmf);
 	if (unlikely(ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY |
@@ -5755,6 +5984,7 @@ vm_fault_t do_set_pmd(struct vm_fault *vmf, struct folio *folio, struct page *pa
 	/*
 	 * Archs like ppc64 need additional space to store information
 	 * related to pte entry. Use the preallocated table for that.
+	 * A table allocated only for deposit is not a final-level table.
 	 */
 	if (arch_needs_pgtable_deposit() && !vmf->prealloc_pte) {
 		vmf->prealloc_pte = pte_alloc_one(vma->vm_mm);
@@ -5923,8 +6153,8 @@ fallback:
 		}
 
 		if (vmf->prealloc_pte)
-			pmd_install(vma->vm_mm, vmf->pmd, &vmf->prealloc_pte);
-		else if (unlikely(pte_alloc(vma->vm_mm, vmf->pmd)))
+			vmf_install_pte(vmf);
+		else if (unlikely(pte_alloc_at(vma->vm_mm, vmf->pmd, addr)))
 			return VM_FAULT_OOM;
 	}
 
@@ -6060,11 +6290,8 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	to_pte = min3(from_pte + nr_pages, (pgoff_t)PTRS_PER_PTE,
 		      pte_off + vma_pages(vmf->vma) - vma_off) - 1;
 
-	if (pmd_none(*vmf->pmd)) {
-		vmf->prealloc_pte = pte_alloc_one(vmf->vma->vm_mm);
-		if (!vmf->prealloc_pte)
-			return VM_FAULT_OOM;
-	}
+	if (pmd_none(*vmf->pmd) && !vmf_prealloc_pte(vmf))
+		return VM_FAULT_OOM;
 
 	rcu_read_lock();
 	ret = vmf->vma->vm_ops->map_pages(vmf,
@@ -6133,7 +6360,8 @@ static vm_fault_t do_cow_fault(struct vm_fault *vmf)
 	if (ret)
 		return ret;
 
-	folio = folio_prealloc(vma->vm_mm, vma, vmf->address, false, false);
+	/* The filesystem can consume this page itself (VM_FAULT_DONE_COW). */
+	folio = folio_prealloc(vma->vm_mm, vma, vmf->address, false, NULL);
 	if (!folio)
 		return VM_FAULT_OOM;
 

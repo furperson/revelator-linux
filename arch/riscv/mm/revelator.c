@@ -2,10 +2,12 @@
 #include <linux/cpuhotplug.h>
 #include <linux/init.h>
 #include <linux/irqflags.h>
+#include <linux/irq_work.h>
 #include <linux/mm_types.h>
 #include <linux/of.h>
 #include <linux/percpu.h>
 #include <linux/revelator.h>
+#include <linux/smp.h>
 
 #include <asm/asm-extable.h>
 #include <asm/csr.h>
@@ -24,17 +26,21 @@
 #define REVELATOR_DISABLE	0
 #define REVELATOR_BIND		1
 #define REVELATOR_REFRESH	2
-#define REVELATOR_WINDOW	64
 
 DEFINE_STATIC_KEY_FALSE(riscv_revelator_csr);
 
 struct revelator_hart {
 	bool available;
-	u64 id;
-	u64 sent_total;
+	/* The current (or lazy) active_mm reference covers this binding. */
+	struct mm_struct *mm;
+	u64 sent_sequence;
 };
 
 static DEFINE_PER_CPU(struct revelator_hart, revelator_hart);
+
+static void revelator_refresh_irq(struct irq_work *work);
+static DEFINE_PER_CPU(struct irq_work, revelator_refresh_work) =
+	IRQ_WORK_INIT_HARD(revelator_refresh_irq);
 
 static inline unsigned long revelator_read_version(void)
 {
@@ -48,30 +54,33 @@ static inline unsigned long revelator_read_version(void)
 	return version;
 }
 
-static u64 revelator_total(const struct revelator_mm *state)
-{
-	return state->data[0] + state->data[1] + state->data[2] + state->data[3];
-}
-
 static void revelator_write_counts(const struct revelator_mm *state)
 {
 	lockdep_assert_held(&state->lock);
-	csr_write(CSR_REVELATOR_TIER1, state->data[1]);
-	csr_write(CSR_REVELATOR_TIER2, state->data[2]);
-	csr_write(CSR_REVELATOR_TIER3, state->data[3]);
-	csr_write(CSR_REVELATOR_FALLBACK, state->data[0]);
+	csr_write(CSR_REVELATOR_TIER1, state->published[1]);
+	csr_write(CSR_REVELATOR_TIER2, state->published[2]);
+	csr_write(CSR_REVELATOR_TIER3, state->published[3]);
+	csr_write(CSR_REVELATOR_FALLBACK, state->published[0]);
 }
 
 void riscv_revelator_disable(void)
 {
 	struct revelator_hart *hart = this_cpu_ptr(&revelator_hart);
+	struct mm_struct *mm = hart->mm;
 
 	lockdep_assert_irqs_disabled();
 	if (!hart->available)
 		return;
 
 	csr_write(CSR_REVELATOR_CONTROL, REVELATOR_DISABLE);
-	hart->id = 0;
+	if (mm) {
+		struct revelator_mm *state = &mm->revelator;
+
+		raw_spin_lock(&state->lock);
+		cpumask_clear_cpu(smp_processor_id(), &state->bound_harts);
+		hart->mm = NULL;
+		raw_spin_unlock(&state->lock);
+	}
 }
 
 void riscv_revelator_bind(struct mm_struct *mm)
@@ -90,29 +99,58 @@ void riscv_revelator_bind(struct mm_struct *mm)
 	csr_write(CSR_REVELATOR_SATP, csr_read(CSR_SATP));
 	revelator_write_counts(state);
 	csr_write(CSR_REVELATOR_CONTROL, REVELATOR_BIND);
-	hart->id = state->id;
-	hart->sent_total = revelator_total(state);
+	hart->mm = mm;
+	hart->sent_sequence = state->sequence;
+	cpumask_set_cpu(smp_processor_id(), &state->bound_harts);
 	raw_spin_unlock(&state->lock);
 }
 
-void riscv_revelator_refresh(struct mm_struct *mm)
+static void revelator_refresh_hart(struct revelator_hart *hart,
+				   const struct revelator_mm *state)
 {
-	struct revelator_hart *hart = this_cpu_ptr(&revelator_hart);
-	struct revelator_mm *state = &mm->revelator;
-	u64 total;
-
-	lockdep_assert_irqs_disabled();
-	if (hart->id != state->id)
-		return;
-
-	/* Each allocating hart publishes after one window of per-mm results. */
-	total = revelator_total(state);
-	if (total - hart->sent_total < REVELATOR_WINDOW)
+	lockdep_assert_held(&state->lock);
+	if (hart->sent_sequence == state->sequence)
 		return;
 
 	revelator_write_counts(state);
 	csr_write(CSR_REVELATOR_CONTROL, REVELATOR_REFRESH);
-	hart->sent_total = total;
+	hart->sent_sequence = state->sequence;
+}
+
+static void revelator_refresh_irq(struct irq_work *work)
+{
+	struct revelator_hart *hart = this_cpu_ptr(&revelator_hart);
+	struct mm_struct *mm = hart->mm;
+	struct revelator_mm *state;
+
+	lockdep_assert_irqs_disabled();
+	/*
+	 * Work is per CPU, not per mm. If a switch raced with the notification,
+	 * the old mm is no longer accessible here; bind already loaded the new
+	 * mm's latest snapshot.
+	 */
+	if (!mm)
+		return;
+	state = &mm->revelator;
+	raw_spin_lock(&state->lock);
+	revelator_refresh_hart(hart, state);
+	raw_spin_unlock(&state->lock);
+}
+
+void riscv_revelator_publish(struct mm_struct *mm)
+{
+	struct revelator_mm *state = &mm->revelator;
+	unsigned int cpu, local = smp_processor_id();
+
+	lockdep_assert_held(&state->lock);
+	lockdep_assert_irqs_disabled();
+	/* The binding mask is not the ASID/TLB residency mask. */
+	for_each_cpu(cpu, &state->bound_harts) {
+		if (cpu == local)
+			revelator_refresh_hart(this_cpu_ptr(&revelator_hart), state);
+		else
+			irq_work_queue_on(per_cpu_ptr(&revelator_refresh_work, cpu), cpu);
+	}
 }
 
 static int revelator_cpu_online(unsigned int cpu)
@@ -156,6 +194,11 @@ static int __init riscv_revelator_init(void)
 	of_node_put(root);
 	if (ret != 1 || version != REVELATOR_ABI_VERSION)
 		return 0;
+	if (!revelator_uses_v1_tiers()) {
+		pr_warn("Revelator: ABI v1 requires N=%u; placement only\n",
+			REVELATOR_V1_DATA_TIERS);
+		return 0;
+	}
 
 	/* Trap handling is installed; probe on each hart before using the ABI. */
 	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "riscv/revelator:online",
