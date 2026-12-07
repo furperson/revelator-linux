@@ -794,6 +794,9 @@ struct vm_fault {
 					 * page table to avoid allocation from
 					 * atomic context.
 					 */
+#ifdef CONFIG_REVELATOR
+	bool revelator_pte_placed;	/* prealloc_pte tried a candidate */
+#endif
 };
 
 struct vm_uffd_ops;

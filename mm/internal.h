@@ -581,7 +581,18 @@ void folio_activate(struct folio *folio);
 
 void free_pgtables(struct mmu_gather *tlb, struct unmap_desc *desc);
 
-void pmd_install(struct mm_struct *mm, pmd_t *pmd, pgtable_t *pte);
+void vmf_install_pte(struct vm_fault *vmf);
+#ifdef CONFIG_MMU
+int __pte_alloc_at(struct mm_struct *mm, pmd_t *pmd, unsigned long addr);
+
+static inline int pte_alloc_at(struct mm_struct *mm, pmd_t *pmd,
+			       unsigned long addr)
+{
+	if (unlikely(pmd_none(*pmd)))
+		return __pte_alloc_at(mm, pmd, addr);
+	return 0;
+}
+#endif
 
 /**
  * sync_with_folio_pmd_zap - sync with concurrent zapping of folios
